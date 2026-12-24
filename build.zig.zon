@@ -1,0 +1,25 @@
+.{
+    .name = .zgbsa,
+    .version = "0.1.0",
+    .fingerprint = 0xa645a47c468cb430,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zbiokit_commons = .{
+            .url = "https://github.com/N283T/zbiokit-commons/archive/refs/tags/v0.11.2.tar.gz",
+            .hash = "zbiokit_commons-0.11.2-lQwT3pY-EwDpGKtjtERmpV0WIb6weGIWHl4aPE6nmcmx",
+        },
+        .zsasa = .{
+            .url = "git+https://github.com/N283T/zsasa.git#d75b71be530230b7b6d41bd043aa44e8fd16b4df",
+            .hash = "zsasa-0.15.0-d7uHxLBGKwDvdcGsCjfnM4NprioPM2cZIi1XU9KNrd7F",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "proofs",
+        "README.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    },
+}
