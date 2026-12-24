@@ -1,5 +1,7 @@
 # zgbsa
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25615871.svg)](https://doi.org/10.5281/zenodo.25615871)
+
 Clean-room MIT **OBC2 Generalized Born (`igb=5`) + SASA** implicit solvent and **MM/GBSA binding energy** calculator in pure Zig 0.17.1, featuring:
 
 - **OBC2 + HCT pairwise descreening** (`alpha = 1.0, beta = 0.8, gamma = 4.85`, `offset = 0.09 Å`) with exact analytical Born-radius chain-rule forces, optional Debye–Hückel salt screening (`--salt` / `--kappa`), vacuum Coulomb interactions, and Shrake–Rupley nonpolar SASA via [`zsasa`](https://github.com/N283T/zsasa).
