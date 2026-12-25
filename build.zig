@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     });
     const zsasa_mod = zsasa.module("zsasa");
 
-    const link_libc = target.result.os.tag == .macos;
+    const link_libc = target.result.os.tag == .macos or (target.result.os.tag == .linux and target.result.abi.isGnu());
 
     const lib_mod = b.addModule("zgbsa", .{
         .root_source_file = b.path("src/root.zig"),
