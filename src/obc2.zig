@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zsasa = @import("zsasa");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 /// Coulomb constant in kcal * A / (mol * e^2) (CODATA exact SI conversion).
 pub const COULOMB_KCAL_MOL_A: f64 = 332.063713299;
@@ -21,18 +22,26 @@ pub const OBC2_OFFSET: f64 = 0.09;
 /// Cold MSL runtime compilation adds ~39 ms on Apple silicon; warm reuse already
 /// beats single-threaded CPU FP64 around N ~= 600 (pass `--device metal` to force).
 pub const AUTO_METAL_MIN_ATOMS: usize = 3072;
+pub const AUTO_CUDA_MIN_ATOMS: usize = 2048;
 
 pub const DeviceMode = enum {
     auto,
     metal,
+    cuda,
     cpu,
 
     pub fn parse(s: []const u8) ?DeviceMode {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "metal")) return .metal;
+        if (std.mem.eql(u8, s, "cuda")) return .cuda;
         if (std.mem.eql(u8, s, "cpu")) return .cpu;
         return null;
     }
+};
+
+pub const GpuContext = union(enum) {
+    metal: *metal.Obc2Context,
+    cuda: *cuda.Obc2Context,
 };
 
 pub const Options = struct {
@@ -103,6 +112,7 @@ pub const Error = error{
     InvalidDielectric,
     InvalidSalt,
     MetalUnavailable,
+    CudaUnavailable,
 } || Allocator.Error;
 
 /// Debye-Huckel inverse screening length kappa (A^-1) from monovalent ionic strength (mol/L).
@@ -189,7 +199,7 @@ fn validateInputs(
 }
 
 /// Evaluate OBC2 GB + vacuum Coulomb (+ optional SASA via `zsasa`) energy and forces.
-/// Pass an optional pre-initialized `metal_ctx` to reuse compiled Metal shaders across calls.
+/// Pass an optional pre-initialized `gpu_ctx` to reuse compiled Metal/CUDA shaders across calls.
 pub fn evaluate(
     allocator: Allocator,
     x: []const f64,
@@ -199,7 +209,7 @@ pub fn evaluate(
     radii: []const f64,
     scales: []const f64,
     opts: Options,
-    metal_ctx: ?*metal.Obc2Context,
+    gpu_ctx: ?GpuContext,
 ) !Result {
     const kappa = try validateInputs(x, y, z, charges, radii, scales, opts);
     const n = x.len;
@@ -225,9 +235,14 @@ pub fn evaluate(
     }
 
     const want_metal = switch (opts.device) {
-        .cpu => false,
+        .cpu, .cuda => false,
         .metal => true,
         .auto => metal.enabled and n >= AUTO_METAL_MIN_ATOMS,
+    };
+    const want_cuda = switch (opts.device) {
+        .cpu, .metal => false,
+        .cuda => true,
+        .auto => !want_metal and cuda.enabled and n >= AUTO_CUDA_MIN_ATOMS,
     };
 
     var e_coul: f64 = 0.0;
@@ -240,7 +255,10 @@ pub fn evaluate(
         defer if (owned_ctx) |*c| c.deinit();
 
         var diag: metal.Diag = .{};
-        const ctx_ptr: ?*metal.Obc2Context = if (metal_ctx) |c| c else blk: {
+        const ctx_ptr: ?*metal.Obc2Context = if (gpu_ctx) |gc| switch (gc) {
+            .metal => |c| c,
+            .cuda => null,
+        } else blk: {
             owned_ctx = metal.Obc2Context.init(&diag) catch |err| {
                 if (opts.device == .metal) return err;
                 break :blk null;
@@ -274,6 +292,51 @@ pub fn evaluate(
             e_coul = gres.e_coul;
             gpu_time_us = gres.gpu_time_us;
             device_used = "metal";
+        } else {
+            try evaluateCpu(allocator, x, y, z, charges, radii, scales, opts, kappa, born, fx, fy, fz, &e_coul, &e_gb);
+        }
+    } else if (want_cuda) {
+        var owned_ctx: ?cuda.Obc2Context = null;
+        defer if (owned_ctx) |*c| c.deinit();
+
+        var diag: cuda.Diag = .{};
+        const ctx_ptr: ?*cuda.Obc2Context = if (gpu_ctx) |gc| switch (gc) {
+            .cuda => |c| c,
+            .metal => null,
+        } else blk: {
+            owned_ctx = cuda.Obc2Context.init(&diag) catch |err| {
+                if (opts.device == .cuda) return err;
+                break :blk null;
+            };
+            break :blk if (owned_ctx) |*c| c else null;
+        };
+
+        if (ctx_ptr) |ctx| {
+            const gres = try ctx.evaluate(
+                x,
+                y,
+                z,
+                charges,
+                radii,
+                scales,
+                opts.offset,
+                opts.alpha,
+                opts.beta,
+                opts.gamma,
+                COULOMB_KCAL_MOL_A,
+                opts.eps_in,
+                opts.eps_out,
+                kappa,
+                born,
+                fx,
+                fy,
+                fz,
+                &diag,
+            );
+            e_gb = gres.e_gb;
+            e_coul = gres.e_coul;
+            gpu_time_us = gres.gpu_time_us;
+            device_used = "cuda";
         } else {
             try evaluateCpu(allocator, x, y, z, charges, radii, scales, opts, kappa, born, fx, fy, fz, &e_coul, &e_gb);
         }
@@ -635,6 +698,37 @@ test "OBC2 Metal GPU matches CPU FP64 when available" {
 
     var gpu = evaluate(std.testing.allocator, &x, &y, &z, &q, &r, &s, .{ .compute_sasa = false, .want_forces = true, .salt_molar = 0.15, .device = .metal }, null) catch |err| {
         if (err == error.MetalUnavailable) return error.SkipZigTest;
+        return err;
+    };
+    defer gpu.deinit();
+
+    const rel_gb = @abs(gpu.e_gb - cpu.e_gb) / @max(@abs(cpu.e_gb), 1.0);
+    const rel_cl = @abs(gpu.e_coul - cpu.e_coul) / @max(@abs(cpu.e_coul), 1.0);
+    try std.testing.expect(rel_gb < 1e-4);
+    try std.testing.expect(rel_cl < 1e-4);
+
+    for (0..x.len) |i| {
+        try std.testing.expectApproxEqAbs(cpu.born_radii[i], gpu.born_radii[i], 1e-4);
+        try std.testing.expectApproxEqAbs(cpu.fx.?[i], gpu.fx.?[i], 1e-3);
+        try std.testing.expectApproxEqAbs(cpu.fy.?[i], gpu.fy.?[i], 1e-3);
+        try std.testing.expectApproxEqAbs(cpu.fz.?[i], gpu.fz.?[i], 1e-3);
+    }
+}
+
+test "OBC2 CUDA GPU matches CPU FP64 when available" {
+    if (comptime !cuda.enabled) return error.SkipZigTest;
+    const x = [_]f64{ 0.0, 1.45, 2.50, 1.80, -0.90, 3.10, -1.70, 0.40 };
+    const y = [_]f64{ 0.0, 0.20, -0.80, 1.90, 1.10, 0.50, -1.20, 2.30 };
+    const z = [_]f64{ 0.0, 0.10, 0.90, -0.40, 0.70, -1.10, 0.30, 1.50 };
+    const q = [_]f64{ -0.42, 0.27, 0.59, -0.57, 0.13, -0.35, 0.45, -0.10 };
+    const r = [_]f64{ 1.55, 1.30, 1.70, 1.50, 1.80, 1.55, 1.20, 1.70 };
+    const s = [_]f64{ 0.79, 0.85, 0.72, 0.85, 0.96, 0.79, 0.85, 0.72 };
+
+    var cpu = try evaluate(std.testing.allocator, &x, &y, &z, &q, &r, &s, .{ .compute_sasa = false, .want_forces = true, .salt_molar = 0.15, .device = .cpu }, null);
+    defer cpu.deinit();
+
+    var gpu = evaluate(std.testing.allocator, &x, &y, &z, &q, &r, &s, .{ .compute_sasa = false, .want_forces = true, .salt_molar = 0.15, .device = .cuda }, null) catch |err| {
+        if (err == error.CudaUnavailable) return error.SkipZigTest;
         return err;
     };
     defer gpu.deinit();

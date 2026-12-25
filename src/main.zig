@@ -6,6 +6,7 @@ const commons = @import("zbiokit_commons");
 const obc2 = zgbsa.obc2;
 const params = zgbsa.params;
 const metal = zgbsa.metal;
+const cuda = zgbsa.cuda;
 
 const usage_text =
     \\zgbsa {s} — clean-room OBC2 Generalized Born + SASA implicit solvent & MM/GBSA
@@ -16,7 +17,7 @@ const usage_text =
     \\COMMANDS:
     \\  energy <input>                        Single-point OBC2 GB + Coulomb + SASA energy
     \\  bind <complex> <receptor> <ligand>    MM/GBSA binding energy (E_complex - E_receptor - E_ligand)
-    \\  bench <input> [--iters K]             Benchmark warm CPU FP64 vs Metal GPU FP32 timings
+    \\  bench <input> [--iters K]             Benchmark warm CPU FP64 vs GPU (Metal/CUDA) FP32 timings
     \\  version                               Print version
     \\  help                                  Print this help message
     \\
@@ -24,7 +25,7 @@ const usage_text =
     \\  .pqr, .pdb, .cif/.mmcif, .bcif (optionally compressed with .gz, .zst, .lz4)
     \\
     \\OPTIONS:
-    \\  --device auto|metal|cpu               Compute backend (default: auto; Metal >= 3072 atoms)
+    \\  --device auto|cuda|metal|cpu          Compute backend (default: auto)
     \\  --forces                              Compute and output analytical forces (kcal/(mol*A))
     \\  --salt M                              Monovalent ionic strength in mol/L (default: 0.0)
     \\  --kappa K                             Explicit Debye-Huckel kappa in A^-1 (overrides --salt)
@@ -231,7 +232,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--device")) {
             const v = try nextValue(args, &i, arg);
             opts.device = obc2.DeviceMode.parse(v) orelse {
-                std.debug.print("error: invalid --device '{s}' (expected auto|metal|cpu)\n", .{v});
+                std.debug.print("error: invalid --device '{s}' (expected auto|cuda|metal|cpu)\n", .{v});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, arg, "--forces")) {
@@ -313,17 +314,22 @@ pub fn main(init: std.process.Init) !void {
             var sys_l = try params.loadSystem(allocator, io, positional.items[2], load_opts);
             defer sys_l.deinit();
 
-            var owned_ctx: ?metal.Obc2Context = null;
-            defer if (owned_ctx) |*c| c.deinit();
+            var owned_metal: ?metal.Obc2Context = null;
+            defer if (owned_metal) |*c| c.deinit();
+            var owned_cuda: ?cuda.Obc2Context = null;
+            defer if (owned_cuda) |*c| c.deinit();
             var diag: metal.Diag = .{};
-            const ctx_ptr: ?*metal.Obc2Context = if (opts.device != .cpu and metal.enabled) blk: {
-                owned_ctx = metal.Obc2Context.init(&diag) catch null;
-                break :blk if (owned_ctx) |*c| c else null;
+            const gpu_ctx: ?obc2.GpuContext = if (opts.device != .cpu and opts.device != .cuda and metal.enabled) blk: {
+                owned_metal = metal.Obc2Context.init(&diag) catch null;
+                break :blk if (owned_metal) |*c| .{ .metal = c } else null;
+            } else if (opts.device != .cpu and opts.device != .metal and cuda.enabled) blk: {
+                owned_cuda = cuda.Obc2Context.init(&diag) catch null;
+                break :blk if (owned_cuda) |*c| .{ .cuda = c } else null;
             } else null;
 
-            const rc = try obc2.evaluate(allocator, sys_c.x, sys_c.y, sys_c.z, sys_c.charges, sys_c.radii, sys_c.scales, opts, ctx_ptr);
-            const rr = try obc2.evaluate(allocator, sys_r.x, sys_r.y, sys_r.z, sys_r.charges, sys_r.radii, sys_r.scales, opts, ctx_ptr);
-            const rl = try obc2.evaluate(allocator, sys_l.x, sys_l.y, sys_l.z, sys_l.charges, sys_l.radii, sys_l.scales, opts, ctx_ptr);
+            const rc = try obc2.evaluate(allocator, sys_c.x, sys_c.y, sys_c.z, sys_c.charges, sys_c.radii, sys_c.scales, opts, gpu_ctx);
+            const rr = try obc2.evaluate(allocator, sys_r.x, sys_r.y, sys_r.z, sys_r.charges, sys_r.radii, sys_r.scales, opts, gpu_ctx);
+            const rl = try obc2.evaluate(allocator, sys_l.x, sys_l.y, sys_l.z, sys_l.charges, sys_l.radii, sys_l.scales, opts, gpu_ctx);
             var bind_res = obc2.computeBinding(rc, rr, rl);
             defer bind_res.deinit();
 
@@ -397,11 +403,12 @@ pub fn main(init: std.process.Init) !void {
             }
             const cpu_ms = @as(f64, @floatFromInt(nowNs(io) - t0)) / 1.0e6 / @as(f64, @floatFromInt(bench_iters));
 
-            var metal_ms: f64 = -1.0;
-            var metal_gpu_ms: f64 = -1.0;
+            var gpu_wall_ms: f64 = -1.0;
+            var gpu_kernel_ms: f64 = -1.0;
             var rel_err_gb: f64 = 0.0;
             var rel_err_coul: f64 = 0.0;
             var dev_name: []const u8 = "unavailable";
+            var backend_label: []const u8 = "GPU";
 
             if (comptime metal.enabled) {
                 var diag: metal.Diag = .{};
@@ -409,12 +416,13 @@ pub fn main(init: std.process.Init) !void {
                     var ctx = ctx_val;
                     defer ctx.deinit();
                     dev_name = ctx.deviceName();
+                    backend_label = "Metal";
 
                     var gm_opts = opts;
                     gm_opts.compute_sasa = false;
                     gm_opts.device = .metal;
 
-                    var wm = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gm_opts, &ctx);
+                    var wm = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gm_opts, .{ .metal = &ctx });
                     rel_err_gb = @abs(wm.e_gb - cpu_e_gb) / @max(@abs(cpu_e_gb), 1.0);
                     rel_err_coul = @abs(wm.e_coul - cpu_e_coul) / @max(@abs(cpu_e_coul), 1.0);
                     wm.deinit();
@@ -422,27 +430,54 @@ pub fn main(init: std.process.Init) !void {
                     const tm0 = nowNs(io);
                     var gpu_us_sum: f64 = 0.0;
                     for (0..bench_iters) |_| {
-                        var rm = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gm_opts, &ctx);
+                        var rm = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gm_opts, .{ .metal = &ctx });
                         gpu_us_sum += rm.gpu_time_us;
                         rm.deinit();
                     }
-                    metal_ms = @as(f64, @floatFromInt(nowNs(io) - tm0)) / 1.0e6 / @as(f64, @floatFromInt(bench_iters));
-                    metal_gpu_ms = gpu_us_sum / 1000.0 / @as(f64, @floatFromInt(bench_iters));
+                    gpu_wall_ms = @as(f64, @floatFromInt(nowNs(io) - tm0)) / 1.0e6 / @as(f64, @floatFromInt(bench_iters));
+                    gpu_kernel_ms = gpu_us_sum / 1000.0 / @as(f64, @floatFromInt(bench_iters));
+                } else |_| {}
+            } else if (comptime cuda.enabled) {
+                var diag: cuda.Diag = .{};
+                if (cuda.Obc2Context.init(&diag)) |ctx_val| {
+                    var ctx = ctx_val;
+                    defer ctx.deinit();
+                    dev_name = ctx.deviceName();
+                    backend_label = "CUDA";
+
+                    var gc_opts = opts;
+                    gc_opts.compute_sasa = false;
+                    gc_opts.device = .cuda;
+
+                    var wc2 = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gc_opts, .{ .cuda = &ctx });
+                    rel_err_gb = @abs(wc2.e_gb - cpu_e_gb) / @max(@abs(cpu_e_gb), 1.0);
+                    rel_err_coul = @abs(wc2.e_coul - cpu_e_coul) / @max(@abs(cpu_e_coul), 1.0);
+                    wc2.deinit();
+
+                    const tc0 = nowNs(io);
+                    var gpu_us_sum: f64 = 0.0;
+                    for (0..bench_iters) |_| {
+                        var rc2 = try obc2.evaluate(allocator, sys.x, sys.y, sys.z, sys.charges, sys.radii, sys.scales, gc_opts, .{ .cuda = &ctx });
+                        gpu_us_sum += rc2.gpu_time_us;
+                        rc2.deinit();
+                    }
+                    gpu_wall_ms = @as(f64, @floatFromInt(nowNs(io) - tc0)) / 1.0e6 / @as(f64, @floatFromInt(bench_iters));
+                    gpu_kernel_ms = gpu_us_sum / 1000.0 / @as(f64, @floatFromInt(bench_iters));
                 } else |_| {}
             }
 
             if (json_out) {
                 try w.print(
-                    \\{{"n_atoms":{d},"iters":{d},"forces":{s},"cpu_ms":{d:.4},"metal_wall_ms":{d:.4},"metal_gpu_ms":{d:.4},"speedup_wall":{d:.3},"rel_err_gb":{e:.3},"rel_err_coul":{e:.3},"device":"{s}"}}
+                    \\{{"n_atoms":{d},"iters":{d},"forces":{s},"cpu_ms":{d:.4},"gpu_wall_ms":{d:.4},"gpu_kernel_ms":{d:.4},"speedup_wall":{d:.3},"rel_err_gb":{e:.3},"rel_err_coul":{e:.3},"device":"{s}"}}
                     \\
                 , .{
                     sys.n_atoms,
                     bench_iters,
                     if (opts.want_forces) "true" else "false",
                     cpu_ms,
-                    metal_ms,
-                    metal_gpu_ms,
-                    if (metal_ms > 0.0) cpu_ms / metal_ms else 0.0,
+                    gpu_wall_ms,
+                    gpu_kernel_ms,
+                    if (gpu_wall_ms > 0.0) cpu_ms / gpu_wall_ms else 0.0,
                     rel_err_gb,
                     rel_err_coul,
                     dev_name,
@@ -451,7 +486,7 @@ pub fn main(init: std.process.Init) !void {
                 try w.print(
                     \\Benchmark {s} ({d} atoms, {d} iters, forces={s})
                     \\  CPU FP64:     {d:.3} ms/eval
-                    \\  Metal FP32:   {d:.3} ms/eval wall ({d:.3} ms GPU kernel) on {s}
+                    \\  {s} FP32:     {d:.3} ms/eval wall ({d:.3} ms GPU kernel) on {s}
                     \\  Speedup:      {d:.2}x (rel err GB={e:.2}, Coul={e:.2})
                     \\
                 , .{
@@ -460,10 +495,11 @@ pub fn main(init: std.process.Init) !void {
                     bench_iters,
                     if (opts.want_forces) "true" else "false",
                     cpu_ms,
-                    metal_ms,
-                    metal_gpu_ms,
+                    backend_label,
+                    gpu_wall_ms,
+                    gpu_kernel_ms,
                     dev_name,
-                    if (metal_ms > 0.0) cpu_ms / metal_ms else 0.0,
+                    if (gpu_wall_ms > 0.0) cpu_ms / gpu_wall_ms else 0.0,
                     rel_err_gb,
                     rel_err_coul,
                 });
